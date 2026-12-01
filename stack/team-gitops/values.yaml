@@ -1,0 +1,76 @@
+stack:
+  teamGitops:
+    enabled: false
+
+    config:
+      # Namespace prefix; each team gets <prefix>-<team>
+      namespacePrefix: openshift-gitops
+      # Name of the ArgoCD resource inside each team namespace
+      argoName: argocd-dev
+      # Teams to create, keyed by name. Values override `defaults` below, e.g.
+      # `dev: {rbacPolicies: ["g, dev-leads, role:admin"]}` or
+      # `test: {ha: true, resources: {server: {limits: {cpu: "1"}}}}`.
+      # Per-team switches, each left out of the ArgoCD spec until set: `applicationSet: true` runs
+      # the ApplicationSet controller, `disableAdmin: true` disables the local admin user. Set
+      # `false` to turn either back off; deleting the key leaves the live value in place.
+      # Which clusters get which teams is decided by where you set this in the cascade.
+      # To remove a team, set its `enabled: false`, wait until Policy teams-team-gitops-<cluster> is
+      # Compliant, then delete the entry. This deletes the team's ArgoCD, and the operator removes
+      # that Argo CD instance; what its Applications deployed stays. Namespace <prefix>-<team>
+      # stays too; delete it by hand. Deleting the entry outright leaves the instance running,
+      # unmanaged.
+      teams: {}
+      # Applied to every team unless the team overrides them
+      defaults:
+        # RBAC every team instance gets, before its own entries
+        rbacPolicies:
+          - "g, system:cluster-admins, role:admin"
+        # Requests and limits per ArgoCD component. applicationSet applies only to teams with
+        # applicationSet: true. An empty controller renders nothing, so the operator default
+        # applies; emptying it after setting it leaves the last value live
+        resources:
+          server:
+            requests: {cpu: 125m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          repo:
+            requests: {cpu: 250m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1024Mi}
+          dex:
+            requests: {cpu: 125m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          redis:
+            requests: {cpu: 125m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          ha:
+            requests: {cpu: 125m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          applicationSet:
+            requests: {cpu: 125m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          controller: {}
+
+    default:
+      remediationAction: enforce
+      severity: medium
+      categories:
+        - CM Configuration Management
+      controls:
+        - CM-2 Baseline Configuration
+      standards:
+        - NIST SP 800-53
+
+    policies:
+      # Requires the ArgoCD CRD from the gitops element on the same cluster.
+      teams:
+        description: "Per-team ArgoCD instances"
+        dependencies:
+          - name: install
+            element: gitops
+        templates:
+          instances:
+            description: "Namespace and ArgoCD instance per team"
+
+          # Renders only when a team is enabled: false
+          instances-removed:
+            description: "Deletes the ArgoCD instance of each team set to enabled: false"
+            complianceType: mustnothave
