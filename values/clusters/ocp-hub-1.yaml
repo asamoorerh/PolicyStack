@@ -1,0 +1,369 @@
+# ocp-hub-1 test layer: exercises what changed from v1.0.0 to 1.2.0 (1.1.0 CHANGELOG and #110-#127)
+# on one disposable ACM hub. The hub reads this file last, without listing it in fleet/hubs/ocp-hub-1.yaml.
+#
+# Scope: only what runs on a single hub with no external dependency. There is no S3 bucket, no
+# external log sink, no GPU node and no mirror registry. Features that need one of them are not
+# here, and the checklist lists them as untested. node-remediation is left out: Node Health Check
+# pulls in Self Node Remediation, which can reboot an isolated control-plane node on its own.
+# Enforcement: operators and config enforce. Settings that are destructive or can lock you out
+# only report or stay off:
+#   - kubeadmin removal: inform
+#   - etcd encryption, APIServer and ingress TLS profiles: InformOnly
+#   - compliance remediate: inform, so applyAll lists remediations without applying them (no reboots)
+#   - registry allowlist: inform
+#   - upgrade trigger: inform, so it never writes desiredUpdate
+#   - machine-health: both roles off, so it only deletes checks named after a MachineSet
+#
+# Waves, one commit each, the next only once every Policy of the last is Compliant (checklist):
+#   1. This file as committed. acm, gitops and team-gitops stay off: the hub's ACM and Argo CD
+#      deliver PolicyStack, so they are handed over only once the rest has synced cleanly.
+#   2. Handover: acm.enabled and gitops.enabled true, plus any Fix key the checklist's section 0
+#      finds (subscription.channel, operatorGroup.name, availabilityConfig: Basic) in the same maps.
+#   3. acm.policies.addons.enabled and teamGitops.enabled true. team-gitops waits for gitops's
+#      install Policy.
+# Capacity: rhoai, virtualization (virt-handler on every node), global-hub (Kafka, Postgres,
+# Grafana), compliance scans, logging collectors, metallb speakers and nfd workers all land in
+# wave 1. Check `oc adm top nodes` first. On a small hub, commit wave 1 with rhoai, virtualization
+# and globalHub set to enabled: false, and turn them on in a commit of their own before wave 2.
+# Storage: with a default StorageClass, virtualization imports Red Hat boot source images into PVCs
+# in openshift-virtualization-os-images (several images, plus scratch PVCs of the same size while
+# importing) and keeps updating them. No curated key turns this off.
+# Hub prerequisites before the first sync: checklist section 0 (Secrets pstack/oauth-htpasswd and
+# pstack/lab-syslog-tls, a default StorageClass, a working break-glass login).
+stack:
+  # --- Handover (docs/guides/operators.md#hand-the-operators-to-policystack): waves 2 and 3 ---
+  # Stands in for values/acm/ocp-hub-1.yaml listed in fleet/hubs/ocp-hub-1.yaml; kept here because
+  # the fleet file is not edited in this test. instance and link stay off, as
+  # docs/guides/operators.md#enable-the-elements requires.
+  acm:
+    enabled: false          # wave 2: true
+    policies:
+      # #110: addon tuning goes onto each ManagedClusterAddOn and AddOnDeploymentConfig reference,
+      # not the ClusterManagementAddOn. Restarts the policy addons on every managed cluster of this
+      # hub, not only local-cluster
+      addons:
+        enabled: false      # wave 3: true
+  gitops:
+    enabled: false          # wave 2: true
+    policies:
+      # Never reconcile the Argo CD that delivers PolicyStack; link depends on instance
+      instance:
+        enabled: false
+      link:
+        enabled: false
+
+  # --- upgrade: #100 signature gate, #115 acceptRisks ---
+  # Renders nothing until fleet/hubs/ocp-hub-1.yaml sets version (POLICY034 keeps version out of
+  # values). Then the Policy is inform, so upgrade-trigger only reports. Remove the block after the
+  # test: on a connected hub the signature gate would hold real upgrades.
+  upgrade:
+    config:
+      # Sentinel that matches no real risk: the guard then names a conditional target's real risks
+      acceptRisks:
+        - PolicyStackLabSentinel
+    policies:
+      upgrade:
+        remediationAction: inform
+        templates:
+          signature:
+            enabled: true
+
+  # --- remediations: 1.1.0 revert a960cbd, registry allowlist is musthave again ---
+  # Inform only: an enforced allowlist blocks every unlisted registry, and musthave never revokes.
+  remediations:
+    enabled: true
+    policies:
+      registries:
+        remediationAction: inform
+      samples:
+        enabled: false
+
+  # --- api-hardening: #98 element, #104 kubeadminRequireLogin, #110 disabled banner deletes ---
+  apiHardening:
+    enabled: true
+    config:
+      auditProfile: WriteRequestBodies   # element default, written out: rolls a kube-apiserver revision
+      # #104: kubeadmin removal also waits for a cluster-admin login through a listed provider (oauth below)
+      kubeadminRequireLogin: true
+      consoleBanners:
+        policystack-test:
+          text: "ocp-hub-1: PolicyStack test hub. Disposable."
+          location: BannerTopBottom
+          color: "#fff"
+          backgroundColor: "#0066cc"
+          link: {href: "https://policystk.io", text: "PolicyStack"}
+        # #110: config-console-banners-removed deletes ConsoleNotification retired-notice
+        retired-notice:
+          enabled: false
+    policies:
+      config:
+        templates:
+          # Report only: slow or lockout-prone to undo
+          etcd-encryption: {enabled: true, remediationAction: InformOnly}
+          audit-profile: {enabled: true}
+          apiserver-tls: {enabled: true, remediationAction: InformOnly}
+          ingress-tls: {enabled: true, remediationAction: InformOnly}
+          console-banners: {enabled: true}
+      # kubeadmin-removal reports instead of deleting Secret kube-system/kubeadmin
+      kubeadmin:
+        enabled: true
+        remediationAction: inform
+
+  # --- oauth: #104 element (HTPasswd, clusterAdmins, token lifetimes, ready check) ---
+  # Needs Secret pstack/oauth-htpasswd (key htpasswd) with user psadmin. Owns OAuth cluster: any
+  # provider not listed here is removed on the first sync. Checklist section 0 confirms a login
+  # that doesn't depend on OAuth (kubeadmin or the installer kubeconfig) before merging.
+  oauth:
+    enabled: true
+    config:
+      identityProviders:
+        ps-local:
+          type: HTPasswd
+          secret: oauth-htpasswd
+      clusterAdmins: [psadmin]
+      accessTokenMaxAgeSeconds: 43200   # 12h
+      accessTokenInactivityTimeout: 2h
+
+  # --- compliance: #107 side-by-side bindings, applyAll/exclude; #123 MANUAL results + reviews ---
+  # Bindings from upstream values/environments/hardened.yaml, which copier doesn't ship. Policy
+  # remediate is inform: applyAll's selection shows as NonCompliant rows and nothing is applied.
+  compliance:
+    enabled: true
+    config:
+      # No assumption about a default StorageClass
+      rawResultStorage:
+        enabled: false
+      bindings:
+        stig:
+          applyAll: true
+          exclude:
+            - project-config-and-template-network-policy
+            - project-config-and-template-resource-quota
+            - service-sshd-disabled
+            - chronyd-or-ntpd-specify-remote-server
+        nist-moderate:
+          profiles:
+            - ocp4-moderate
+            - ocp4-moderate-node
+            - rhcos4-moderate
+          applyAll: true
+          exclude:
+            - chronyd-client-only
+            - chronyd-no-chronyc-network
+            - chronyd-or-ntpd-set-maxpoll
+            - chronyd-or-ntpd-specify-multiple-servers
+            - chronyd-or-ntpd-specify-remote-server
+            - configure-crypto-policy
+            - coreos-nousb-kernel-argument
+      # #107: an explicit entry wins over applyAll
+      remediations:
+        rhcos4-stig-master-sysctl-kernel-dmesg-restrict: false
+      # #123: a current review passes a MANUAL result; an expired one is still reported
+      reviews:
+        rbac-least-privilege:
+          by: "PolicyStack test, hub owner"
+          expires: 2027-12-01
+          reason: "Lab hub, cluster-admin bindings reviewed by hand. Test entry"
+        partition-for-var-log-audit:
+          by: "PolicyStack test, hub owner"
+          expires: 2026-11-01
+          reason: "Expired review. Test entry"
+    policies:
+      findings:
+        templates:
+          manual:
+            enabled: true
+      remediate:
+        enabled: true
+        remediationAction: inform
+
+  # --- logging: #103 forwarders Policy ---
+  # No external sink: the URL is the collector's own loopback, where nothing listens. Exercises the
+  # ClusterLogForwarder, per-forwarder SA and bindings, hub Secret copy and ready gate. Delivery is
+  # not tested. tls:// keeps compliance's STIG uses-tls rule passing. Every collector retries and
+  # buffers while it exists: once forwarders-logging is Compliant and the CLF Ready, commit
+  # lab-syslog: {enabled: false} straight away (checklist section 2). Hub prerequisite:
+  #   oc -n pstack create secret generic lab-syslog-tls \
+  #     --from-literal=ca-bundle.crt="$(oc -n pstack get cm kube-root-ca.crt -o jsonpath='{.data.ca\.crt}')"
+  logging:
+    enabled: true
+    policies:
+      forwarders:
+        enabled: true
+    config:
+      forwarders:
+        lab-syslog:
+          type: syslog
+          url: tls://127.0.0.1:6514
+          logTypes: [application, infrastructure]
+          secret: {name: lab-syslog-tls, ca: ca-bundle.crt}
+
+  # --- eso: #110 ExternalSecretsConfig cluster + ready gate (no settings) ---
+  eso:
+    enabled: true
+
+  # --- team-gitops: #105 per-team applicationSet/disableAdmin/controller resources ---
+  # Wave 3: waits for gitops's install Policy. #110 instances-removed is a later commit:
+  # dev: {enabled: false}.
+  teamGitops:
+    enabled: false          # wave 3: true
+    config:
+      teams:
+        dev:
+          applicationSet: true
+          disableAdmin: true
+          resources:
+            controller:
+              requests: {cpu: 250m, memory: 512Mi}
+              limits: {cpu: "1", memory: 1Gi}
+        qa: {}   # neither switch set: both keys absent from its ArgoCD spec
+
+  # --- metallb: #110 per-entry enabled: false deletes the object ---
+  # TEST-NET-1 (RFC 5737) with autoAssign: false, so no Service ever gets an address. The removal
+  # is a second commit that sets both lab-test entries to enabled: false.
+  metallb:
+    enabled: true
+    policies:
+      addressing:
+        enabled: true
+    config:
+      ipAddressPools:
+        lab-test:
+          addresses: ["192.0.2.0/28"]
+          autoAssign: false
+      l2Advertisements:
+        lab-test:
+          ipAddressPools: [lab-test]
+
+  # --- global-hub: #101 element (operator, MulticlusterGlobalHub, ready gate) ---
+  # Needs a default StorageClass. storageClass is unset on purpose (cluster default): it can't be
+  # changed after the first enable. Basic keeps one Kafka broker, fixed at first enable.
+  globalHub:
+    enabled: true
+    config:
+      availabilityConfig: Basic
+      retention: 1m   # Red Hat's minimum; exercises the non-default path (default 18m)
+
+  # --- cert-manager: dependency of lws, kueue and rhoai (operator + CA ClusterIssuer only) ---
+  certManager:
+    enabled: true
+
+  # --- nfd: #125 NodeFeatureRules + ready Policy ---
+  nfd:
+    enabled: true
+    config:
+      rules:
+        ps-test-rhcos:            # plain labels
+          labels:
+            ps-test.example.com/rhcos: "true"
+          matchFeatures:
+            - feature: system.osrelease
+              matchExpressions:
+                ID: {op: In, value: ["rhcos"]}
+        ps-test-os-template:      # NFD Go template that ACM must leave alone
+          labelsTemplate: |
+            {{ range .system.osrelease }}ps-test.example.com/os-{{ .Name }}={{ .Value }}
+            {{ end }}
+          matchFeatures:
+            - feature: system.osrelease
+              matchExpressions:
+                ID: {op: Exists}
+        ps-test-retired:          # renders rules-nfd-removed (mustnothave)
+          enabled: false
+
+  # --- nvidia-gpu: #125 element. No GPU nodes ---
+  # Operator, ClusterPolicy, time-slicing ConfigMap and dashboard apply. ready stays NonCompliant
+  # (NoGPUNodes) by design. driverVersion stays unset: musthave can't clear a pin.
+  nvidiaGpu:
+    enabled: true
+    config:
+      timeSlicing:
+        ps-test-shared: 4
+      timeSlicingDefault: ps-test-shared
+
+  # --- lws: #126 element; needed by Kueue's LeaderWorkerSet framework ---
+  lws:
+    enabled: true
+
+  # --- kueue: #126 element (instance, flavors, queues, labelled namespace, delete path) ---
+  kueue:
+    enabled: true
+    config:
+      # The list replaces the default whole: defaults + LeaderWorkerSet
+      frameworks:
+        - BatchJob
+        - Pod
+        - Deployment
+        - StatefulSet
+        - RayJob
+        - RayCluster
+        - PyTorchJob
+        - TrainJob
+        - SparkApplication
+        - LeaderWorkerSet
+      resourceFlavors:
+        default-flavor: {}
+        ps-test-retired: {enabled: false}   # renders queues-kueue-removed
+      clusterQueues:
+        ps-test:
+          flavors:
+            - {name: default-flavor, quota: {cpu: 4, memory: 8Gi}}
+      namespaces:
+        ps-test-kueue: {clusterQueue: ps-test}
+
+  # --- rhoai: #126 element (DSC v2, smallest footprint, Kueue, queued hardware profile) ---
+  rhoai:
+    enabled: true
+    config:
+      components:
+        - dashboard
+        - workbenches
+      kueue: true
+      defaultHardwareProfile: false   # default-profile has no queue
+      hardwareProfiles:
+        ps-test-small:
+          displayName: Small (queued)
+          resources:
+            cpu: {min: 1, default: 1, max: 2}
+            memory: {min: 1Gi, default: 2Gi, max: 4Gi}
+          localQueue: default
+        ps-test-retired:
+          enabled: false              # renders config-rhoai-profiles-removed
+
+  # --- virtualization: #127 live migration, overcommit, eviction, workload update, placement ---
+  # Placement uses labels every node already carries and a toleration for a taint nobody sets, so
+  # nothing moves. memoryOvercommitPercentage stays 100: above it needs the swap MachineConfig.
+  # Boot source PVCs land on the default StorageClass (header).
+  virtualization:
+    enabled: true
+    config:
+      liveMigration:
+        parallelMigrationsPerCluster: 2
+        parallelOutboundMigrationsPerNode: 1
+        progressTimeout: 300
+        bandwidthPerMigration: "1Gi"
+      cpuAllocationRatio: 4
+      evictionStrategy: LiveMigrateIfPossible
+      workloadUpdate:
+        methods: [LiveMigrate, Evict]
+        batchEvictionSize: 5
+        batchEvictionInterval: 30s
+      infra:
+        nodeSelector:
+          node-role.kubernetes.io/worker: ""
+      workloads:
+        nodeSelector:
+          kubernetes.io/os: linux
+        tolerations:
+          - key: ps-test.example.com/virt
+            operator: Exists
+            effect: NoSchedule
+
+  # --- machine-health: #110 a role set to enabled: false deletes MachineHealthCheck <machineset> ---
+  # Both roles off: no check is created, so nothing replaces machines. Without MachineSets (UPI,
+  # agent, SNO) it renders nothing to delete and the test is vacuous.
+  machineHealth:
+    enabled: true
+    config:
+      worker: {enabled: false}
+      infra: {enabled: false}
